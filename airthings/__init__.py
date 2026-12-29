@@ -84,6 +84,14 @@ class AirthingsDevice:
         return self.sensors.keys()
 
 
+@dataclass
+class AirthingsRateLimit:
+    """Hourly request limit of the API client, as last reported by the API."""
+    limit: int
+    remaining: int
+    reset: datetime
+
+
 class AirthingsError(Exception):
     """General Airthings exception occurred."""
 
@@ -100,6 +108,22 @@ class AirthingsNotFoundError(AirthingsError):
     """Requested resource does not exist or is no longer accessible."""
 
 
+class AirthingsRateLimitError(AirthingsError):
+    """Request limit exceeded, retry_after is the number of seconds to wait."""
+
+    def __init__(self, retry_after: int | None) -> None:
+        """Init rate limit error."""
+        super().__init__(f"Airthings rate limit exceeded, retry after {retry_after} seconds")
+        self.retry_after = retry_after
+
+
+def _parse_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class Airthings:
     """Airthings data handler."""
 
@@ -114,6 +138,12 @@ class Airthings:
         self._cache_updated = None
         self._unresolved_accounts: set[str] = set()
         self._unresolved_devices: set[tuple[str, str]] = set()
+        self._rate_limit: AirthingsRateLimit | None = None
+
+    @property
+    def rate_limit(self) -> AirthingsRateLimit | None:
+        """Rate limit from the latest response that reported it."""
+        return self._rate_limit
 
     async def _fetch_list(self, path, key):
         response = await self._request(f"{API_URL}{path}?_={time.time_ns()}")
@@ -233,6 +263,14 @@ class Airthings:
             raise AirthingsError("No accessible Airthings account")
         return res
 
+    def _update_rate_limit(self, headers):
+        limit = _parse_int(headers.get("X-RateLimit-Limit"))
+        remaining = _parse_int(headers.get("X-RateLimit-Remaining"))
+        reset = _parse_int(headers.get("X-RateLimit-Reset"))
+        if limit is None or remaining is None or reset is None:
+            return
+        self._rate_limit = AirthingsRateLimit(limit, remaining, datetime.fromtimestamp(reset, UTC))
+
     async def _request(self, url, retry=3):
         _LOGGER.debug("Request %s %s", url, retry)
         if self._access_token is None:
@@ -244,14 +282,17 @@ class Airthings:
         try:
             async with asyncio.timeout(TIMEOUT):
                 response = await self._websession.get(url, headers=headers)
+            self._update_rate_limit(response.headers)
             if response.status != 200:
                 response.release()
             if response.status in (403, 404):
                 raise AirthingsNotFoundError(
                     f"No access to {url}, response: {response.status} {response.reason}"
                 )
+            if response.status == 429:
+                raise AirthingsRateLimitError(_parse_int(response.headers.get("X-RateLimit-Retry-After")))
             if response.status != 200:
-                if retry > 0 and response.status != 429:
+                if retry > 0:
                     self._access_token = None
                     return await self._request(url, retry=retry - 1)
                 _LOGGER.error(

@@ -20,6 +20,8 @@ from airthings import (
     AirthingsError,
     AirthingsLocation,
     AirthingsNotFoundError,
+    AirthingsRateLimit,
+    AirthingsRateLimitError,
     get_token,
 )
 
@@ -32,11 +34,13 @@ class MockResponse:
         text_data: str | None = None,
         status: int = 200,
         reason: str = "OK",
+        headers: dict[str, str] | None = None,
     ) -> None:
         self._json_data = json_data
         self._text_data = text_data
         self.status = status
         self.reason = reason
+        self.headers = headers or {}
         self.released = False
 
     async def json(self) -> dict | list | None:
@@ -838,3 +842,41 @@ def test_device_recorded_at(sample: dict, expected: datetime | None) -> None:
     device = AirthingsDevice.init_from_response({"serialNumber": "1"} | sample, "", {})
 
     assert device.recorded == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "retry_after"),
+    [({"X-RateLimit-Retry-After": "42"}, 42), ({"X-RateLimit-Retry-After": "soon"}, None), ({}, None)],
+)
+async def test_request_raises_rate_limit_error(headers: dict[str, str], retry_after: int | None) -> None:
+    airthings, websession = make_airthings()
+    websession.get = AsyncMock(return_value=MockResponse(status=429, reason="Too Many Requests", headers=headers))
+
+    with pytest.raises(AirthingsRateLimitError) as err:
+        await airthings._request("url")
+    assert err.value.retry_after == retry_after
+    assert websession.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_is_read_from_latest_response_that_reports_it() -> None:
+    airthings, websession = make_airthings()
+    limit = {"X-RateLimit-Limit": "120", "X-RateLimit-Reset": "1792667520"}
+    websession.get = AsyncMock(
+        side_effect=[
+            MockResponse(json_data={}, headers=limit | {"X-RateLimit-Remaining": "119"}),
+            MockResponse(json_data={}),
+            MockResponse(json_data={}, headers=limit),
+            MockResponse(status=429, headers=limit | {"X-RateLimit-Remaining": "0"}),
+        ]
+    )
+    reset = datetime(2026, 10, 22, 11, 12, tzinfo=UTC)
+
+    assert airthings.rate_limit is None
+    for _ in range(3):
+        await airthings._request("url")
+        assert airthings.rate_limit == AirthingsRateLimit(limit=120, remaining=119, reset=reset)
+    with pytest.raises(AirthingsRateLimitError):
+        await airthings._request("url")
+    assert airthings.rate_limit == AirthingsRateLimit(limit=120, remaining=0, reset=reset)
